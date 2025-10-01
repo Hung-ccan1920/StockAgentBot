@@ -1,0 +1,26 @@
+# Thư mục build và dist do PyInstaller tạo ra
+/dist/
+/build/
+
+# Các file tạm của Python
+__pycache__/
+/.vscode/
+*.pyc
+
+# Thư mục môi trường ảo
+/.venv/
+
+# Các file cấu hình của PyInstaller
+*.spec
+
+# Biến môi trường
+.env
+
+# Dữ liệu ck
+stock-data.txt
+
+# file keygen
+ssh-keygen
+
+#file exe
+*.exe
