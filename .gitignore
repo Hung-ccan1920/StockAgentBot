@@ -2,6 +2,10 @@
 /dist/
 /build/
 
+# Thư mục web cục bộ:
+/static/
+/templates/
+
 # Các file tạm của Python
 __pycache__/
 /.vscode/
@@ -16,8 +20,8 @@ __pycache__/
 # Biến môi trường
 .env
 
-# Dữ liệu ck
-stock-data.txt
+# File txt
+*.txt
 
 # file keygen
 ssh-keygen
