@@ -5,6 +5,7 @@ Xử lý dữ liệu chứng khoán từ file data.txt (cophieu68.vn).
 Dữ liệu gốc chỉ có: Ticker, Date, Open, High, Low, Close, Volume.
 Tính thêm các chỉ báo kỹ thuật để lọc cơ bản.
 """
+from rag_model import create_rag_index
 
 import asyncio
 import pandas as pd
@@ -15,12 +16,21 @@ import requests
 import zipfile
 from datetime import datetime, time, timedelta
 import tempfile
+from bs4 import BeautifulSoup
+import json
+import multiprocessing
+import re
 
 _cached_df = None
 _cache_timestamp = 0.0
+URL_FILE_PATH = "scraped_urls.txt" 
+TICKER_DATA_PATH='tickers.json'
+SEPA_JSON_PATH = "sepa.json"
+ARTICLES_PATH = "articles.json"
 
 URL_ALL = "https://www.cophieu68.vn/download/_amibroker.php?type=all"
 
+# ============= 3 hàm phụ cho get_latest_data============
 def download_cophieu68() -> str:
     """
     Hàm tải và giải nén dữ liệu từ cophieu68.vn
@@ -160,7 +170,7 @@ def load_data_txt(file_path: str ) -> pd.DataFrame:
     df = df.sort_values(by=["Ticker", "Date"])
 
     return df
-
+# =========================================================
 def get_latest_data() -> pd.DataFrame:
     """
     Hàm quản lý trung tâm: Tải dữ liệu nếu cần, và đọc file từ đĩa
@@ -231,7 +241,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 def filter_sepa_technical(df: pd.DataFrame) -> pd.DataFrame:
     """
     Lọc theo tiêu chí SEPA (phiên bản chỉ dùng dữ liệu kỹ thuật).
-    """
+    """    
     # Lấy dòng dữ liệu của ngày cuối cùng cho mỗi mã
     latest = df.sort_values("Date").groupby("Ticker").tail(1)
 
@@ -268,6 +278,8 @@ def filter_sepa_technical(df: pd.DataFrame) -> pd.DataFrame:
         "12. Min Avg Volume (50 days) > 150k": latest['ema_v50'] > 150000,
         
         "13. Min Price > 10": latest['Close'] > 10,
+
+        '14. Ticker != ^': latest['Ticker'].str[0] != '^',
     }
 
     # --- TỰ ĐỘNG KẾT HỢP CÁC ĐIỀU KIỆN ---
@@ -279,17 +291,6 @@ def filter_sepa_technical(df: pd.DataFrame) -> pd.DataFrame:
         final_filter &= condition
                    
     return latest[final_filter]
-
-def filter_canslim_technical(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Lọc theo tiêu chí CANSLIM (phiên bản chỉ dùng dữ liệu kỹ thuật).
-    """
-    latest = df.sort_values("Date").groupby("Ticker").tail(1)
-    cond = (
-        (latest["Close"] >= 0.95 * latest["High52w"]) &
-        (latest["Volume"] > 1.5 * latest["AvgVolume50"])
-    )
-    return latest[cond]
 
 def dynamic_filter(python_code_string: str) -> str:
     """
@@ -420,10 +421,7 @@ async def search_and_read_f319(ticker: str, max_article: int = 20) -> str:
                             thread_text.append(f"{date_text}: {post_text.strip()}")
             
                     if thread_text:
-                         all_content.append(f"--- NỘI DUNG TỪ CHỦ ĐỀ SỐ {i+1} ---\nURL: {url}\n" + "\n---\n".join(thread_text))
-
-                    if i == 5:
-                        break    
+                        all_content.append(f"--- NỘI DUNG TỪ CHỦ ĐỀ SỐ {i+1} ---\nURL: {url}\n" + "\n".join(thread_text).strip()) 
                 except Exception as e:
                     print(f"Could not scrape {url} with Playwright: {e}")
             
@@ -441,8 +439,9 @@ async def scrape_fireant_news(ticker: str, max_articles: int = 20) -> str:
     sau đó cuộn xuống để đọc và tổng hợp nội dung của một số lượng bài viết ('max_articles') mới nhất.
     Rất hữu ích khi cần lấy tin tức chính thống về một cổ phiếu.
     """
+    global ticker_data
     all_articles_content = []
-
+    new_data = [] # data mới sẽ lưu vào articles.json
     print(f"--- [Playwright] Starting Fireant scrape task for {ticker}, target: {max_articles} articles ---")
     
     async with async_playwright() as p:
@@ -510,6 +509,9 @@ async def scrape_fireant_news(ticker: str, max_articles: int = 20) -> str:
             print(f"--- [Playwright] Collected {len(urls_to_scrape)} unique links. Start scraping content... ---")
             # print('\n'.join(urls_to_scrape))
 
+            # Lấy link mới chưa có trong file
+            new_links = filter_new_urls(urls_to_scrape)
+
             # 5. Vào từng link và lấy nội dung bài viết
             for i, url in enumerate(urls_to_scrape):
                 try:
@@ -519,12 +521,25 @@ async def scrape_fireant_news(ticker: str, max_articles: int = 20) -> str:
                     
                     # Lấy tất cả các thẻ <p> bên trong div#post_content
                     paragraphs = await page.locator("div#post_content p").all_text_contents()
-                    article_body = "\n".join(paragraphs)
-                    
+                    article_body = "\n".join(paragraphs).strip()
+
                     # Lấy tiêu đề
                     title = await page.locator("div.font-semibold.leading-10").first.text_content()
+
                     
+
                     all_articles_content.append(f"--- BÀI VIẾT SỐ {i+1} ---\nTIÊU ĐỀ: {title.strip()}\nURL: {url}\n\n{article_body.strip()}")
+                    
+                    # Kiểm tra link mới mới lưu vào
+                    if url in new_links:
+                        ticker_info = extract_tickers_from_content(article_body,ticker_data)
+
+                        new_data.append({
+                            "title": title.strip(),
+                            "content": article_body.strip(),
+                            "ticker": ', '.join(ticker_info["tickers"]),
+                            "industry":', '.join(ticker_info["industries"]),
+                        })
                 except Exception as e:
                     print(f"Could not scrape content from {url}: {e}")
             
@@ -533,69 +548,256 @@ async def scrape_fireant_news(ticker: str, max_articles: int = 20) -> str:
         finally:
             # Luôn đóng trình duyệt sau khi hoàn thành
             await browser.close()
+
+    # Add new articles to json
+    add_articles_and_link(new_data, new_links)
             
     return "\n\n".join(all_articles_content)
 
-# def filter_stock_data(tickers: list[str]):
-#     """
-#     Lọc file ASCII định dạng Amibroker, chỉ giữ lại các dòng có ticker trong danh sách tickers.
-#     """
-#     _file_path= download_cophieu68()
-#     output_file = os.path.join(tempfile.gettempdir(),"filtered_stocks.txt")
+def filter_new_urls(urls) -> list:
+    """
+    Lọc các URL mới chưa có trong file và lưu chúng.
+    Trả về danh sách các URL mới đã lưu.
+    """
+    global URL_FILE_PATH
+    # Load existing URLs 
+    if not os.path.exists(URL_FILE_PATH):
+        return set()
+    with open(URL_FILE_PATH, "r", encoding="utf-8") as f:
+        existing_urls = {line.strip() for line in f if line.strip()}
+
+    new_urls = [url for url in urls if url not in existing_urls]
+
+    return new_urls
+
+async def scrape_article_24hmoney(is_add_artiles) -> str:
+    """
+    Scrape article links from a news website and then get the content of each article.
+    Mục tiêu: Lấy các đường link, tiêu đề và nội dung bài viết từ trang https://24hmoney.vn/.
+    """
+    global ticker_data
+    list_page_url = 'https://24hmoney.vn/'
     
-#      # Kiểm tra file dữ liệu gốc
-#     if not _file_path or not os.path.exists(_file_path):
-#         print("❌ ERROR: File dữ liệu gốc không tồn tại. Vui lòng tải dữ liệu trước.")
-#         return None
+    scraped_data = []
     
-#     tickers = [t.strip().upper() for t in tickers]
-#     output_lines = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        # --- TỐI ƯU: TẠO CONTEXT MỚI ĐỂ CHẶN TÀI NGUYÊN ---
+        context = await browser.new_context()
+        page = await context.new_page()
+        await page.route("**/*", lambda route: route.abort() 
+            if route.request.resource_type in ["image", "stylesheet", "font", "media"] 
+            else route.continue_()
+        )
 
-#     with open(_file_path, "r", encoding="utf-8") as f:
-#         lines = f.readlines()
+        try:
+            # Step 1: Scrape links from the list page
+            print(f"Navigating to the list page: {list_page_url}...")
+            await page.goto(list_page_url, timeout=60000)
+            html_content = await page.content()
+            soup = BeautifulSoup(html_content, 'html.parser')
+            
+            article_items = soup.find_all('article', class_='article-item-2024')
+            article_links = []
+            news=[]
 
-#     # Nếu header bị dính dòng đầu → tách ra
-#     first_line = lines[0]
-#     if ">" in first_line and "," in first_line.split(">")[-1]:
-#         # Ví dụ: "<Ticker>,...,<Volume>000001.SS,19901219,..."
-#         parts = first_line.split(">")
-#         header = ">".join(parts[:-1]) + ">\n"
-#         first_data = parts[-1].strip()
-#         lines = [header, first_data + "\n"] + lines[1:]
-#     else:
-#         header = first_line
+            if article_items:
+                for article_tag in article_items:
+                    header_tag = article_tag.find('h3')
+                    if header_tag:
+                        link_tag = header_tag.find('a', href=True)
+                        if link_tag:
+                            article_links.append(link_tag['href'])
+            else:
+                print("Could not find any articles on the list page.")
+                return None
 
-#     output_lines.append(header)
+            # unique_links = list(set(article_links))
+            print(f"Found {len(article_links)} article links.")
 
-#     # Lọc các dòng còn lại
-#     for line in lines[1:]:
-#         if not line.strip():
-#             continue
-#         ticker = line.split(",")[0].strip().upper()
-#         if ticker in tickers:
-#             output_lines.append(line)
+            # ---- : Lọc link mới và lưu vào file ----
+            links_to_scrape = filter_new_urls(article_links)
 
-#     # Ghi ra file mới
-#     with open( output_file, "w", encoding="utf-8") as f:
-#         f.writelines(output_lines)
+            if not links_to_scrape:
+                print("No new articles to scrape. Exiting.")
+                return None
+            
+            print(f'{len(links_to_scrape)} new links to scrape.')
 
-#     print(f"✅ Đã tạo file lọc: {output_file} ({len(output_lines)-1} dòng dữ liệu)")
-#     return output_file
+            # Step 2: Scrape content for each article
+            for link in links_to_scrape:
+                print(f"Scraping content from: {link}")
+                await page.goto(link, timeout=60000)
+                article_html = await page.content()
+                article_soup = BeautifulSoup(article_html, 'html.parser')
+                
+                # Get the title
+                title_tag = article_soup.find('span', class_='title-header')
+                title = title_tag.get_text(strip=True) if title_tag else "No Title Found"
+                
+                # Get the content
+                paragraphs = article_soup.find_all('p', class_='news-content-block')
+                content = " ".join([p.get_text(strip=True) for p in paragraphs])
+                
+                # Get tickers and industies
+                ticker_info = extract_tickers_from_content(content,ticker_data)
 
+                scraped_data.append({
+                    "title": title,
+                    "content": content,
+                    "ticker": ', '.join(ticker_info["tickers"]),
+                    "industry":', '.join(ticker_info["industries"]),
+                })
+
+                news.append(f"\nTitle: {title}\nContent: {content}")
+                news.append('\n -----')
+
+        except Exception as e:
+            print(f"An error occurred: {e}")
+            return None
+            
+        finally:
+            await browser.close()
+
+    # Step 3: Save the content to a JSON file
+    if is_add_artiles:
+        add_articles_and_link(scraped_data, links_to_scrape)
+
+    return "\n".join(news)
+
+def load_ticker_data() -> dict:
+    """
+    Loads stock ticker data from a JSON file with the new structure
+    and organizes it into a dictionary for fast lookup.
+    """
+    stock_data_lookup = {}
+    if not os.path.exists(TICKER_DATA_PATH):
+        print(f"Error: The file '{TICKER_DATA_PATH}' was not found.")
+        return stock_data_lookup
+    
+    with open(TICKER_DATA_PATH, "r", encoding="utf-8") as f:
+        data = json.load(f)
+        
+    for industry, tickers in data.items():
+        for ticker_info in tickers:
+            ticker_symbol = ticker_info["ticker"] 
+
+            # Bỏ tên công ty đi
+            stock_data_lookup[ticker_symbol] = {
+                # "name": ticker_info["company_name"], 
+                "industry": industry
+            }
+
+    return stock_data_lookup
+
+ticker_data = load_ticker_data()
+
+def extract_tickers_from_content(content: str, tickers_data: dict) -> dict:
+    """
+    Trích xuất mã cổ phiếu từ văn bản tin tức.
+    - Loại bỏ cụm viết hoa không phải mã (VD: CTCP, GDP...)
+    - Xử lý cả trường hợp dính liền chữ thường như 'cựcKDH'
+    - Chỉ giữ lại các mã có trong stock_data.keys()
+    """
+    # 1️⃣ Chuẩn hóa: thêm khoảng trắng trước cụm 3-4 ký tự in hoa dính liền chữ thường hoặc tiếng Việt
+    text = re.sub(r'(?<=[a-zàáảãạăâèéẻẽẹêìíỉĩịòóỏõọôơùúủũụưỳýỷỹỵđ])([A-Z]{3,4})', r' \1', content)
+
+    # 2️⃣ Loại bỏ các cụm viết hoa không phải mã cổ phiếu phổ biến
+    exclude = {"CTCP", "TNHH", "TCT", "CP", "GDP", "VNINDEX", "HOSE", "HNX", "UPCOM", "VN30", "TP.HCM", 'USD'}
+
+    # 3️⃣ Tìm các cụm 3 ký tự in hoa
+    potential_tickers = re.findall(r'\b[A-Z]{3}\b', text)
+
+    # 4️⃣ Lọc trùng và chỉ giữ mã có thật trong stock_data
+    potential_tickers = [t for t in potential_tickers if t not in exclude and t in tickers_data.keys()]
+
+    # 5️⃣ Xóa trùng giữ thứ tự xuất hiện
+    seen = set()
+    potential_tickers = [t for t in potential_tickers if not (t in seen or seen.add(t))]
+
+    extracted_tickers = set()
+    extracted_industries = set()
+
+    # Kiểm tra tính hợp lệ của từng chuỗi 3 ký tự viết hoa tìm được
+    for ticker_match in potential_tickers: 
+        # Chỉ so sánh với mã cổ phiếu trong dictionary để xác thực
+        if ticker_match in tickers_data.keys():
+            extracted_tickers.add(ticker_match)
+            extracted_industries.add(tickers_data[ticker_match]["industry"])
+
+    return {
+        "tickers": sorted(list(extracted_tickers)),
+        "industries": sorted(list(extracted_industries))
+    }
+
+def add_articles_and_link(data: list, links: list):
+    ''' 
+    Save the content to a JSON file
+    Save the new link to a text file
+    Run rag index
+
+    '''
+    existing_data = []
+    
+    if len(data) == 0:
+        return
+    
+    # Save the content to a JSON file
+    # 1. Check if the file exists and has content
+    if os.path.exists(ARTICLES_PATH) and os.path.getsize(ARTICLES_PATH) > 0:
+        try:
+            with open(ARTICLES_PATH, "r", encoding="utf-8") as f:
+                existing_data = json.load(f)
+        except json.JSONDecodeError:
+            print(f"Warning: The file {ARTICLES_PATH} is empty or corrupted. Creating a new one.")
+            existing_data = []
+
+    # 2. Add new articles to the existing data
+    # Gộp danh sách mới vào đầu danh sách cũ
+    updated_data = data + existing_data
+    
+    # 3. Write all data back to the file, overwriting the old content
+    with open(ARTICLES_PATH, "w", encoding="utf-8") as f:
+        json.dump(updated_data, f, ensure_ascii=False, indent=4)
+        
+    print(f"Data has been saved to {ARTICLES_PATH}")
+
+    # 4. Appends new URLs to the text file.
+    with open(URL_FILE_PATH, "a", encoding="utf-8") as f:
+        for url in links:
+            f.write(url + "\n")
+            
+    print(f"Saved {len(links)} new URLs to {URL_FILE_PATH}")
+
+    # 5: Tạo một tiến trình riêng biệt để chạy create_rag_index_direct
+    print("Starting background process to update RAG index...")
+    p = multiprocessing.Process(target=create_rag_index)
+    p.start()
 
 if __name__ == "__main__":
-    # df = load_data_txt()
-    # df = compute_indicators(df)
-    # print("Dữ liệu sau khi tính chỉ báo:", df.head())
+    df = get_latest_data()
+    df = compute_indicators(df)
+    print("Dữ liệu sau khi tính chỉ báo:", df.head())
 
-    # sepa = filter_sepa_technical(df)
-    # print("Kết quả lọc SEPA (technical-only):", sepa.head())
+    sepa = filter_sepa_technical(df)
+    print("Kết quả lọc SEPA (technical-only):", sepa.head())
 
-    result = asyncio.run(scrape_fireant_news("HPG"))
-    print(result)
+    # result = asyncio.run(scrape_fireant_news("GEX", 5))
+    # print(result)
+
+    # result = asyncio.run(scrape_article_24hmoney(True))
+    # print(result)
 
     # tickers = ["HPG", "VCB", "VNM", "MSN", "FPT"]
     # filter_stock_data(tickers)
 
     # canslim = filter_canslim_technical(df)
     # print("Kết quả lọc CANSLIM (technical-only):", canslim.head())
+
+    # Load the data once at the start of your script
+    # stock_data_from_json = load_ticker_data()
+    
+    # sample_content = "Trong quý 3, CTCP Đầu tư Phát triển Công nghiệp Bảo Thư (BII) đã có kết quả kinh doanh tích cựcKDH, ACB, KDH."
+    
+    # result = extract_tickers_from_content(sample_content, stock_data_from_json)
+    # print(result)

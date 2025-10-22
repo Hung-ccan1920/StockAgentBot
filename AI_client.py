@@ -3,28 +3,38 @@ gemini_client.py
 --------------------------------
 Dùng Google Gemini API để phân tích cổ phiếu đã lọc.
 """
-from stock_tool import get_latest_data, compute_indicators, filter_sepa_technical, search_and_read_f319, scrape_fireant_news
+from stock_tool import get_latest_data, compute_indicators, filter_sepa_technical, search_and_read_f319, scrape_fireant_news, scrape_article_24hmoney
+from rag_model import retrieve_articles
 
 import os
 import google.generativeai as genai
 import asyncio
 from dotenv import load_dotenv
+import json
+from  stock_tool import SEPA_JSON_PATH
+
+# from openai import OpenAI
 
 load_dotenv()
-# Lấy API key từ biến môi trường (nên lưu trong .env)
-google_api_key = os.getenv("GOOGLE_API_KEY")
-model = os.getenv("MODEL")
 
-if not google_api_key:
+# Lấy API key từ biến môi trường (nên lưu trong .env)
+# google_api_key = os.getenv("GOOGLE_API_KEY")
+google_api_key_backup = os.getenv("GOOGLE_API_KEY_BACKUP")
+
+model_name = os.getenv("MODEL")
+
+if not google_api_key_backup:
     raise ValueError("⚠️ Bạn chưa thiết lập GOOGLE_API_KEY trong biến môi trường!")
 
-genai.configure(api_key=google_api_key)
+# Tạo Gemini AI
+# genai.configure(api_key=google_api_key)
+# gemini_client = genai.GenerativeModel(model_name)
 
-# Tạo model Gemini
-model = genai.GenerativeModel(model)
+# Tạo Gemini AI cho hàm tóm tắt bài báo gởi định kỳ
+genai.configure(api_key=google_api_key_backup)
+gemini_client_for_article = genai.GenerativeModel(model_name)
 
-
-def analyze_stocks(tickers, method) -> str:
+async def analyze_stocks(tickers) -> str:
     """
     Gửi danh sách cổ phiếu đã lọc sang Gemini để viết báo cáo phân tích.
 
@@ -32,35 +42,42 @@ def analyze_stocks(tickers, method) -> str:
     ----------
     df : pd.DataFrame
         DataFrame kết quả lọc.
-    method : str
-        Bộ lọc sử dụng ("SEPA" hoặc "CANSLIM").
 
     Returns
     -------
     str
         Văn bản phân tích từ Gemini.
     """
+    if not tickers:
+        return ''
+
+    # Lấy bài báo liên quan từ RAG
+    knowledge_articles = retrieve_articles(tickers)
 
     prompt = f"""
-Bạn là một chuyên gia phân tích chứng khoán theo trường phái {method}. Bạn tập trung chủ yếu vào phân tích cơ bản, không cần quan tâm các chi tiết kỹ thuật.
+Bạn là một chuyên gia phân tích chứng khoán theo trường phái phân tích cơ bản. Bạn tập trung chủ yếu vào phân tích cơ bản, không cần quan tâm các chi tiết kỹ thuật.
 Hãy lập báo cáo phân tích ngắn gọn cho các cổ phiếu sau: {tickers}. Nếu {tickers} không có gì thì trả về kết quả không có cổ phiếu nào đạt tiêu chí của bộ lọc.
 Lưu ý bỏ qua các mã, chỉ số, hợp đồng tương lai,.. không phải là cổ phiếu
+Bạn có thể tham khảo các thông tin sau để hỗ trợ phân tích:
+{knowledge_articles}
 
 Yêu cầu báo cáo:
 - Phân tích cơ bản từng cổ phiếu, tham khảo thông tin từ các nguồn công khai (cafef, fireant, báo cáo tài chính,…).
   + Nếu công ty có kế hoạch/dự án đang triển khai hoặc trong tương lai → nêu cụ thể và đánh giá thêm về kỳ vọng tăng trưởng.
-- Đặt các cổ phiếu trong bối cảnh nhóm ngành, phân tích triển vọng theo tiêu chí của trường phái {method}.
+- Đặt các cổ phiếu trong bối cảnh nhóm ngành.
 - Nhóm các cổ phiếu theo ngành.
 - Đưa ra đánh giá tính khả quan, tiềm năng tăng trưởng doanh thu, lợi nhuận trong thời gian tới (có lợi / bất lợi), và thêm ký hiệu (màu khác nhau) trước mỗi cổ phiếu để dễ nhận biết nhanh : [⬆Có lợi / ⬇ Bất lợi / - Trung tính]
 - Phân loại các cổ phiếu vào từng nhóm ngành
 - Nếu số lượng cổ phiếu quá nhiều, chỉ nêu đánh giá với các cổ phiếu có lợi, các cổ phiếu còn lại chỉ cần phân vào nhóm bất lợi hoặc trung tính.
+- Kết quả đầu ra chỉ là bài báo cáo phân tích cổ phiếu, không cần lời chào hỏi và các lưu ý không liên quan.
     """
 
-    response = model.generate_content(prompt)
+    # response = gemini_client.generate_content(prompt)
+    response = await gemini_client_for_article.generate_content_async(prompt) # Dùng API có sẵn chứ ko dùng của user
     
     return response.text
 
-def thread_summarize(threads_content) -> str:
+async def thread_summarize(threads_content) -> str:
     """
     Tóm tắt và phân tích nội dung được cung cấp.
 
@@ -72,9 +89,11 @@ def thread_summarize(threads_content) -> str:
     Returns
     -------
     str
-        Văn bản phân tích từ Gemini.
+        Bài phân tích tổng hợp tất cả nội dung của threads thành 1 bài.
     """
-
+    if not threads_content:
+        return ''
+    
     prompt = f"""
     **BỐI CẢNH:**
     Bạn là một nhà phân tích tài chính cấp cao, chuyên gia trong việc tổng hợp và đối chiếu thông tin từ cả nguồn tin chính thống (báo chí, báo cáo) và nguồn tin cộng đồng (diễn đàn, mạng xã hội) để đưa ra một cái nhìn toàn cảnh về một cổ phiếu.
@@ -134,8 +153,58 @@ def thread_summarize(threads_content) -> str:
     {threads_content}
     """
 
-    response = model.generate_content(prompt)
+    # response = gemini_client.generate_content(prompt)
+    response = await gemini_client_for_article.generate_content_async(prompt) # Dùng API có sẵn chứ ko dùng của user
+    
+    return response.text
 
+async def summarize_with_ai(articles_text: str) -> str:
+    """
+    Tóm tắt bài báo chứng khoán bằng Gemini AI.
+      Returns
+    -------
+    str
+        Bài tóm tắt theo từng chủ đề.
+    """
+    if not articles_text:
+        return ''
+    
+    prompt = f"""
+        Bạn là chuyên gia phân tích chứng khoán. Hãy tóm tắt từng bài báo sau đây bằng tiếng Việt theo định dạng rõ ràng.
+
+        Yêu cầu:
+        1. Mỗi bài có dạng:
+        Title: <tiêu đề bài báo>
+        Content: <nội dung bài báo>
+
+        2. Với mỗi bài, hãy xuất ra theo mẫu:
+        Title: <giữ nguyên tiêu đề>
+        Summary: <tóm tắt ngắn gọn, súc tích, tập trung vào trọng tâm, tối đa 2-3 câu, giữ lại các thông tin chính như mã cổ phiếu, mức tăng/giảm, nguyên nhân, nhóm ngành, dòng tiền, hoặc yếu tố vĩ mô>
+
+        3. Sau khi tóm tắt tất cả bài báo, hãy viết một đoạn **Phân tích chung** khoảng 3-4 câu:
+        - Nhận định xu hướng tổng thể của thị trường hoặc nhóm ngành.
+        - Nêu tâm lý nhà đầu tư, dòng tiền, và yếu tố tác động nổi bật.
+        - Không đưa ý kiến chủ quan, chỉ dựa trên nội dung bài báo.
+
+        4. Giữ định dạng sau trong phần xuất ra (rất quan trọng):
+        Title: ...
+        Summary: ...
+        ---
+        (cho từng bài)
+        Cuối cùng:
+        Tổng phân tích:
+        <đoạn phân tích chung>
+
+        ---
+        Các bài báo:
+        {articles_text}
+        """
+    print("Sending articles to Gemini for summarization...")
+
+    response = await gemini_client_for_article.generate_content_async(prompt)
+
+    print("Received summary from Gemini.")
+    
     return response.text
 
 if __name__ == "__main__":
@@ -144,9 +213,14 @@ if __name__ == "__main__":
     # sepa = filter_sepa_technical(df)
     # print("Kết quả lọc SEPA (technical-only):", sepa.head())
 
-    # report = analyze_stocks(sepa['Ticker'].tolist(), method="SEPA")
-    # print(report)
+    report = asyncio.run( analyze_stocks('KDH'))
+    print(report)
 
-    result = asyncio.run(scrape_fireant_news("DPM"))
-    summarize = thread_summarize(result)
-    print(summarize)
+    # result = asyncio.run(scrape_fireant_news("DPM"))
+    # summarize = thread_summarize(result)
+    # print(summarize)
+
+    # articles = asyncio.run(scrape_article_24hmoney())
+    # if articles:
+    #     summarize = summarize_with_ai(articles)
+    #     print(summarize)

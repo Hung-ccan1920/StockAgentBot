@@ -28,3 +28,12 @@ ssh-keygen
 
 #file exe
 *.exe
+
+#file bat
+*.bat
+
+#file json
+*.json
+
+# file faiss
+*.faiss

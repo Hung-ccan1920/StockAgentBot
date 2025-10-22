@@ -4,11 +4,13 @@ from langchain_core.prompts import PromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 # Import các hàm đã có từ các file khác của bạn
-from stock_tool import get_latest_data, compute_indicators, filter_sepa_technical, filter_canslim_technical, dynamic_filter, search_and_read_f319, scrape_fireant_news
-from gemini_client import analyze_stocks, thread_summarize
+from stock_tool import get_latest_data, compute_indicators, filter_sepa_technical, dynamic_filter, search_and_read_f319, scrape_fireant_news
+from AI_client import analyze_stocks, thread_summarize
 from pydantic.v1 import BaseModel, Field
 import asyncio
 import json
+
+SEPA_JSON_PATH = "sepa.json"
 
 @tool
 def tool_filter_sepa(query: str) -> str:
@@ -16,6 +18,19 @@ def tool_filter_sepa(query: str) -> str:
     Chạy bộ lọc cổ phiếu theo các tiêu chí kỹ thuật của phương pháp SEPA.
     Rất hữu ích khi người dùng muốn lọc cổ phiếu theo phương pháp SEPA.
     """
+    # Kiểm tra đã có dữ liệu daily chưa để khỏi chạy lại
+    if os.path.exists(SEPA_JSON_PATH):
+        with open(SEPA_JSON_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        # Lấy danh sách ticker
+        sepa_tickers = data.get("sepa_ticker", "")
+
+        if sepa_tickers:
+            print(f'Sử dụng dữ liệu từ file: {SEPA_JSON_PATH}')
+            stock_list = sepa_tickers.split(", ")
+            return f"Bộ lọc SEPA tìm thấy {len(stock_list)} cổ phiếu tiềm năng: {stock_list}\n"
+            
     df = get_latest_data()
     df_with_indicators = compute_indicators(df)
     filtered = filter_sepa_technical(df_with_indicators)
@@ -23,33 +38,25 @@ def tool_filter_sepa(query: str) -> str:
     return f"Bộ lọc SEPA tìm thấy {len(stock_list)} cổ phiếu tiềm năng: {stock_list}\n"
 
 @tool
-def tool_filter_canslim(query: str) -> str:
+def tool_analyze(query: str) -> str:
     """
-    Chạy bộ lọc cổ phiếu theo các tiêu chí kỹ thuật của phương pháp CANSLIM.
-    Rất hữu ích khi người dùng muốn lọc cổ phiếu theo phương pháp CANSLIM.
+    Phân tích một danh sách cổ phiếu theo bộ lọc .
+    Rất hữu ích khi người dùng yêu cầu phân tích, đánh giá hoặc tóm tắt về danh sách cổ phiếu đã được lọc.
     """
-    df = get_latest_data()
-    df_with_indicators = compute_indicators(df)
-    filtered = filter_canslim_technical(df_with_indicators)
-    stock_list = filtered['Ticker'].tolist()
-    return f"Bộ lọc CANSLIM tìm thấy {len(stock_list)} cổ phiếu tiềm năng: {stock_list}"
+    # Kiểm tra đã có dữ liệu daily chưa để khỏi chạy lại
+    if os.path.exists(SEPA_JSON_PATH):
+        with open(SEPA_JSON_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
 
-@tool
-def tool_analyze_sepa(query: str) -> str:
-    """
-    Phân tích một danh sách cổ phiếu theo bộ lọc SEPA bằng Gemini.
-    Rất hữu ích khi người dùng yêu cầu phân tích, đánh giá hoặc tóm tắt về danh sách cổ phiếu SEPA đã được lọc.
-    """
-    analysis_result = analyze_stocks(query, method="SEPA")
-    return analysis_result
+        # Lấy kết quả phân tích
+        sepa_analyze_result = data.get("sepa_analyze_result", "")
 
-@tool
-def tool_analyze_canslim(query: str) -> str:
-    """
-    Phân tích một danh sách cổ phiếu theo bộ lọc CANSLIM bằng Gemini.
-    Rất hữu ích khi người dùng yêu cầu phân tích, đánh giá hoặc tóm tắt về danh sách cổ phiếu CANSLIM đã được lọc.
-    """
-    analysis_result = analyze_stocks(query, method="CANSLIM")
+        if sepa_analyze_result:
+            print(f'Sử dụng dữ liệu từ file: {SEPA_JSON_PATH}')
+            return sepa_analyze_result
+        
+    analysis_result = asyncio.run(analyze_stocks(query))
+    # analysis_result = analyze_stocks(query)
     return analysis_result
 
 @tool
@@ -86,7 +93,7 @@ async def tool_scrape_f319(ticker: str, max_articles: int= 20 ) -> str:
             pass
 
     content = await search_and_read_f319(ticker, max_articles)
-    summary = thread_summarize(content)
+    summary = await thread_summarize(content)
     return summary
 
 @tool(args_schema=ScrapeInput)
@@ -109,51 +116,33 @@ async def tool_scrape_fireant(ticker: str, max_articles: int= 20 ) -> str:
             pass
 
     content = await scrape_fireant_news(ticker, max_articles)
-    summary = thread_summarize(content)
+    summary = await thread_summarize(content)
     return summary
 # ---------------------
 # Khởi tạo Agent
 # ---------------------
-def create_stock_agent():
+def create_stock_agent(google_api_key: str):
     """
     Hàm này khởi tạo và trả về một agent có khả năng sử dụng các công cụ chứng khoán.
     """
     # 1. Khởi tạo LLM
     # Thư viện sẽ tìm biến môi trường GOOGLE_API_KEY
-    google_api_key = os.getenv("GOOGLE_API_KEY")
     model = os.getenv("MODEL")
 
     llm = ChatGoogleGenerativeAI(model=model,
-                                 google_api_key = google_api_key,
+                                 google_api_key=google_api_key,
                                  temperature=0.0,
                                  max_output_tokens=8192)
 
     # 2. Định nghĩa danh sách các công cụ
     tools = [
         tool_filter_sepa,
-        tool_filter_canslim,
-        tool_analyze_sepa,
-        tool_analyze_canslim,
+        tool_analyze,
         tool_dynamic_filter,
         tool_scrape_f319,
         tool_scrape_fireant
     ]
-    
-    #     QUY TẮC TRẢ LỜI: Khi một công cụ đã trả về một bài phân tích chi tiết, Final Answer của bạn PHẢI LÀ TOÀN BỘ NỘI DUNG của bài phân tích đó, không được tóm tắt hay thêm bớt
-    #     Hãy tuân thủ định dạng sau một cách nghiêm ngặt:
-    #     Question: câu hỏi bạn nhận được
-    #     Thought: bạn nên suy nghĩ về những gì cần làm cho bước tiếp theo.
-    #     Action: hành động DUY NHẤT cần thực hiện, phải là một trong các công cụ sau [{tool_names}]
-    #     Action Input: đầu vào cho hành động đó
-    #     SAU KHI ĐƯA RA "Action" và "Action Input", HÃY DỪNG LẠI. Đừng tự viết "Observation".
-    #     Nếu bạn đã có đủ thông tin để trả lời, hãy sử dụng định dạng sau:
-    #     Thought: Tôi đã có câu trả lời cuối cùng.
-    #     Final Answer: câu trả lời cuối cùng cho câu hỏi ban đầu.
-    #     Bắt đầu!
-    #     Question: {input}
-    #     Thought: {agent_scratchpad}
-    #     """
-    # )
+
 
     prompt = PromptTemplate.from_template(
         """
@@ -172,9 +161,9 @@ def create_stock_agent():
         **BƯỚC 2: CHỌN BỘ CÔNG CỤ PHÙ HỢP VÀ HÀNH ĐỘNG.**
         ---
         **NẾU Ý ĐỊNH LÀ (A) - PHÂN TÍCH DỮ LIỆU SỐ:**
-        - Với yêu cầu lọc đơn giản là "lọc sepa" hoặc "lọc canslim", hãy dùng tool có sẵn (`tool_filter_sepa`, `tool_filter_canslim`).
+        - Với yêu cầu lọc đơn giản là "lọc sepa", hãy dùng tool có sẵn (`tool_filter_sepa`).
         - Với **TẤT CẢ** các yêu cầu lọc/tính toán phức tạp khác, **BẮT BUỘC** phải dùng `tool_dynamic_filter` và **tự viết code Python** theo hướng dẫn bên dưới.
-        - Với yêu cầu phân tích các cổ phiếu đã được lọc, hãy dùng tool có sẵn (`tool_analyze_sepa`, `tool_analyze_canslim`).
+        - Với yêu cầu phân tích các cổ phiếu đã được lọc, hãy dùng tool có sẵn (`tool_analyze`).
 
         *HƯỚNG DẪN VIẾT CODE CHO `tool_dynamic_filter`:*
         1. Input là một chuỗi code Python.
@@ -185,6 +174,7 @@ def create_stock_agent():
         6. Gợi ý thêm: 
          - Các mã này đại diện cho các ngành chính trên thị trường Việt Nam: ^NGANHANG, ^NH, ^BDS, ^CK, ^DAUKHI, ^THEP, ^XAYDUNG, ^XD, ^VLXD, ^THUCPHAM, ^THUYSAN, ^NANGLUONG, ^OIL, ^CONGNGHE, ^CNTT, ^DUOCPHAM, ^CSSK, ^TCK, ^NLN, ^PHANBON, ^CAOSU, ^SXHGD, ^SXKD, ^SXNHC, ^SXPT, ^SXTBMM, ^THUONGMAI, ^DICHVU, ^GIAODUC, ^DVTVHT, ^DVLTAUGT, ^VANTAI, ^TPDU, ^KHOANGSAN
          - Các mã này đại diện cho các chỉ số thị trường: ^VNINDEX, ^VN30, ^VN30_HOSE, ^HASTC, ^UPCOM
+        7. Yêu cầu là lọc cổ phiếu thì bỏ qua các mã không phải cổ phiếu (chỉ số, hợp đồng tương lai,...)
         *VÍ DỤ VIẾT CODE:*
         VÍ DỤ 1:
         - Người dùng: "tìm các cổ phiếu có giá dưới 20 và vol hôm nay > 1.5 lần vol TB 50 ngày"
@@ -212,7 +202,7 @@ def create_stock_agent():
         Định dạng trả lời phải tuân thủ nghiêm ngặt:
         Question: câu hỏi bạn nhận được
         Thought: suy nghĩ của bạn, bao gồm cả việc bạn đã phân loại yêu cầu của người dùng như thế nào.
-        Action: hành động (phải là một trong [{tool_names}])
+        Action: hành động (có thể là một trong [{tool_names}])
         Action Input: đầu vào cho hành động (đúng theo định dạng tương ứng)
         Observation: kết quả của hành động
         ... (lặp lại nếu cần)
@@ -239,25 +229,11 @@ def create_stock_agent():
     )
     return agent_executor
 
-# if __name__ == "__main__":
-#     stock_agent = create_stock_agent()
-#     # Sử dụng phương thức .invoke() thay cho .run() đã cũ
-#     # result = stock_agent.invoke({
-#     #     "input": "So sánh mức tăng của các cổ phiếu bất động sản với mức tăng của ngành bất động sản trong 3 tháng gần nhất",
-#     #     "chat_history": []
-#     # })
-#     result = stock_agent.invoke({
-#         "input": "đọc tin trên f319 về mã DPM",
-#         "chat_history": []
-#     })
-#     # In ra kết quả cuối cùng
-#     print("\n--- FINAL RESULT ---")
-#     print(result['output'])
-
 # --- TẠO HÀM MAIN BẤT ĐỒNG BỘ ĐỂ CHẠY TEST ---
-async def main():
+async def run_agent():
     print("--- Creating News Agent ---")
-    agent = create_stock_agent()
+    google_api_key = os.getenv("GOOGLE_API_KEY")
+    agent = create_stock_agent(google_api_key=google_api_key)
     question = "đọc tin mã CEO trên fireant"
     # SỬ DỤNG `await` và `ainvoke` THAY VÌ `invoke`
     result = await agent.ainvoke({
@@ -271,4 +247,4 @@ if __name__ == '__main__':
 
     # Chạy hàm main bất đồng bộ bằng asyncio
 
-    asyncio.run(main()) 
+    asyncio.run(run_agent()) 
